@@ -1,0 +1,5 @@
+(library
+ (name mastodon)
+ (libraries ptime spindle-http wiretype)
+ (preprocess
+  (pps ppx_wiretype)))

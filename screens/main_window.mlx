@@ -1,0 +1,641 @@
+open Guitype
+module R = Reactive
+module Api = Mastodon.Api
+module Entity = Mastodon.Entity
+module Preferences = Kept.Preferences
+
+type computer = {
+  web : Client.Web.t;
+  sign_in : Client.Sign_in.account Welcome.browser;
+  create : Client.Sign_in.made Welcome.browser;
+  download : Pictures.download;
+  open_url : string -> (unit, string) result;
+  notify : title:string -> string -> unit;
+  tell_server : string -> unit;
+  random : int -> string;
+}
+
+let notifications_address = "nelly://notifications"
+let new_post_address = "nelly://new"
+
+(* With the sidebar they are 1,089 points wide at the least: a fourth would not
+   fit a screen of 1,280. *)
+let most_columns = 3
+
+type column = {
+  key : int;
+  place : Browsing.place;
+  source : Source.t R.accessor;  (** What its first page shows. *)
+  set_source : Source.t R.setter;
+}
+
+(* What the menus do while somebody is signed in. *)
+type desk = {
+  session : Session.t;
+  columns : column list R.accessor;  (** The sidebar's first. *)
+  active : unit -> column option;  (** The one the person was last in. *)
+  sources : unit -> Source.t list;
+  add : Source.t -> unit;
+  close : column -> unit;
+  go : Source.t -> unit;  (** In the sidebar's. *)
+}
+
+let has_room desk =
+  List.compare_length_with (R.get desk.columns) most_columns < 0
+
+let current desk =
+  Option.bind (desk.active ()) (fun column -> Browsing.current column.place)
+
+let failing what = function
+  | Ok answer -> Some answer
+  | Error e ->
+      Logging.warn (fun m ->
+          m "could not ask %s: %s" what (Client.error_to_string e));
+      None
+
+let make computer ~now ~mono_clock ~folder ~cache () =
+  let kept = Kept.Account.make ~folder in
+  let cache = Filename.concat cache "Nelly" in
+  (match Sys.mkdir cache 0o755 with () -> () | exception Sys_error _ -> ());
+  let pictures =
+    Pictures.make ~download:computer.download ~now
+      ~folder:(Filename.concat cache "Pictures")
+  in
+  let minute, set_minute = R.create_signal ~equals:Ptime.equal (now ()) in
+  App.fork (fun () ->
+      while true do
+        Eio.Time.Mono.sleep_span mono_clock Mtime.Span.(1 * min);
+        R.set set_minute (now ())
+      done);
+  let preferences, set_preferences =
+    R.create_signal (Preferences.read ~folder)
+  in
+  let prefer preferences =
+    R.set set_preferences preferences;
+    match Preferences.write ~folder preferences with
+    | Ok () -> ()
+    | Error why -> Session.fail ("This could not be kept: " ^ why)
+  in
+  let account, set_account = R.create_signal (Kept.Account.read kept) in
+  let composing, set_composing = R.create_signal None in
+  let viewing, set_viewing = R.create_signal None in
+  let desk, set_desk = R.create_signal None in
+  let web address =
+    match computer.open_url address with
+    | Ok () -> ()
+    | Error why -> Session.fail why
+  in
+  let in_deskbar () = (R.get preferences).deskbar in
+  if R.untrack (fun () -> Option.is_some (R.get account) && in_deskbar ()) then
+    computer.tell_server Watch.changed;
+
+  let sign_out () =
+    match R.get account with
+    | None -> ()
+    | Some signed_in ->
+        if
+          Dialog.alert ~kind:Warning
+            ~text:
+              "Do you want to sign out? Nelly forgets this account until you \
+               sign in again."
+            ~buttons:[ ("Cancel", false); ("Sign out", true) ]
+            ()
+        then (
+          (match Kept.Account.keep kept None with
+          | Ok () -> ()
+          | Error why ->
+              Session.fail ("The account could not be forgotten: " ^ why));
+          (* Its columns may be of its own lists. *)
+          prefer { (R.get preferences) with columns = [] };
+          if in_deskbar () then computer.tell_server Watch.changed;
+          R.batch (fun () ->
+              R.set set_composing None;
+              R.set set_viewing None;
+              R.set set_account None);
+          R.detach (fun () ->
+              App.fork (fun () ->
+                  match Client.Sign_in.out ~web:computer.web signed_in with
+                  | Ok () -> ()
+                  | Error e ->
+                      Logging.warn (fun m ->
+                          m "the server was not told of a sign-out: %s"
+                            (Client.error_to_string e)))))
+  in
+
+  (* All that is there while an account is signed in: disposed with it, its
+     stream among it. *)
+  let signed_in (signed_in : Client.Sign_in.account) =
+    let client =
+      Client.create ~web:computer.web ~mono_clock ~server:signed_in.server
+        ~token:signed_in.token
+    in
+    let me, set_me = R.create_signal None in
+    let server, set_server = R.create_signal None in
+    let lists, set_lists = R.create_signal [] in
+    let unread, set_unread = R.create_signal ~equals:Int.equal 0 in
+    let session : Session.t =
+      {
+        account = signed_in;
+        client;
+        me;
+        server;
+        posts = Posts.make ();
+        pictures;
+        now = minute;
+      }
+    in
+    let home =
+      Feed.make
+        ~key:(fun (p : Entity.post) -> (p.id :> string))
+        ~ask:(Client.page client) (Api.timeline Home)
+    in
+    let notifications =
+      Feed.make
+        ~key:(fun (n : Entity.notification) -> (n.id :> string))
+        ~ask:(Client.page client) Api.notifications
+    in
+    (* How often they were read: a count asked for before is out of date. *)
+    let reads = ref 0 in
+    let read (newest : Entity.notification) =
+      incr reads;
+      R.set set_unread 0;
+      if in_deskbar () then computer.tell_server Watch.seen;
+      App.fork (fun () ->
+          ignore
+            (failing "to mark notifications as read"
+               (Client.call client (Api.read_up_to newest.id))
+              : unit option))
+    in
+    let context : Browsing.context =
+      {
+        session;
+        home;
+        notifications;
+        read;
+        web;
+        compose = (fun start -> R.set set_composing (Some start));
+        look = (fun opened -> R.set set_viewing (Some opened));
+      }
+    in
+    let active, set_active = R.create_signal ~equals:Int.equal 0 in
+    let last_key = ref (-1) in
+    let make_column source =
+      incr last_key;
+      let key = !last_key in
+      let pages, set_pages = R.create_signal [] in
+      let ahead, set_ahead = R.create_signal [] in
+      let place : Browsing.place =
+        {
+          pages;
+          set_pages;
+          ahead;
+          set_ahead;
+          takes_keys = ref false;
+          used = (fun () -> R.set set_active key);
+        }
+      in
+      let shown, set_source = R.create_signal ~equals:Source.equal source in
+      Browsing.open_ context place source;
+      { key; place; source = shown; set_source }
+    in
+    let first = R.untrack (fun () -> make_column Home) in
+    first.place.takes_keys := true;
+    let columns, set_columns =
+      R.create_signal
+        (first
+        :: R.untrack (fun () ->
+            List.map make_column
+              (List.filteri
+                 (fun i _ -> i < most_columns - 1)
+                 (List.filter_map Source.of_string (R.get preferences).columns)))
+        )
+    in
+    let keep_columns () =
+      let beside =
+        List.filter (fun c -> not (Int.equal c.key first.key)) (R.get columns)
+      in
+      prefer
+        {
+          (R.get preferences) with
+          columns = List.map (fun c -> Source.to_string (R.get c.source)) beside;
+        }
+    in
+    let choose column source =
+      R.batch (fun () ->
+          R.set set_active column.key;
+          R.set column.set_source source;
+          Browsing.open_ context column.place source)
+    in
+    (* Those the server has not turned off; all, until it has said. *)
+    let live_feeds () =
+      match R.get session.server with
+      | None -> [ Source.Local; Federated ]
+      | Some (s : Entity.server) ->
+          (if s.local_feed then [ Source.Local ] else [])
+          @ if s.federated_feed then [ Source.Federated ] else []
+    in
+    let desk =
+      {
+        session;
+        columns;
+        active =
+          (fun () ->
+            let key = R.get active in
+            List.find_opt (fun c -> Int.equal c.key key) (R.get columns));
+        sources =
+          (fun () ->
+            [ Source.Home; Notifications ]
+            @ live_feeds ()
+            @ (if Option.is_some (R.get me) then [ Source.Mine ] else [])
+            @ [ Source.Favourites; Bookmarks ]
+            @ List.map (fun l -> Source.List l) (R.get lists));
+        add =
+          (fun source ->
+            let column = make_column source in
+            column.place.takes_keys := true;
+            R.batch (fun () ->
+                R.update set_columns (fun all -> all @ [ column ]);
+                R.set set_active column.key);
+            keep_columns ());
+        close =
+          (fun column ->
+            R.batch (fun () ->
+                R.set set_active first.key;
+                R.update set_columns
+                  (List.filter (fun c -> not (Int.equal c.key column.key))));
+            keep_columns ());
+        go =
+          (fun source ->
+            first.place.takes_keys := false;
+            choose first source);
+      }
+    in
+    let recount () =
+      let before = !reads in
+      Option.iter
+        (fun n -> if Int.equal before !reads then R.set set_unread n)
+        (failing "how much is unread" (Client.call client Api.unread))
+    in
+    let hear : Client.event -> unit = function
+      | Connected ->
+          Feed.catch_up home;
+          Feed.catch_up notifications;
+          App.fork recount
+      | Arrived post -> Feed.arrive home post
+      | Changed status -> Posts.changed session.posts status
+      | Deleted id -> Posts.deleted session.posts id
+      | Notified n ->
+          Feed.arrive notifications n;
+          R.update set_unread succ;
+          (* Nelly's server tells of it where there is one. *)
+          if (R.get preferences).notifications && not (in_deskbar ()) then
+            let title, text = Entity.told n in
+            computer.notify ~title text
+    in
+    R.untrack (fun () -> R.set set_desk (Some desk));
+    R.on_cleanup (fun () -> R.set set_desk None);
+    App.fork (fun () ->
+        R.set set_me
+          (failing "who is signed in" (Client.call client Api.own_account));
+        let said = failing "what the server allows" (Client.server client) in
+        R.set set_server said;
+        App.fork (fun () ->
+            Option.iter (R.set set_lists)
+              (failing "for the lists" (Client.call client Api.people_lists)));
+        let streaming =
+          Option.bind said (fun (s : Entity.server) -> s.streaming)
+        in
+        Option.iter
+          (fun path -> Client.follow client ~streaming path hear)
+          (Api.stream Home));
+    let entry ?text source =
+      Sidebar.Entry
+        {
+          icon = Source.icon source;
+          text = Option.value text ~default:(Source.name source);
+          value = source;
+        }
+    in
+    let lines () =
+      [
+        Sidebar.Heading "Timelines";
+        entry Home;
+        (match R.get unread with
+        | 0 -> entry Notifications
+        | n ->
+            entry Notifications
+              ~text:(Printf.sprintf "%s (%d)" (Source.name Notifications) n));
+      ]
+      @ (match live_feeds () with
+        | [] -> []
+        | feeds -> Sidebar.Heading "Explore" :: List.map entry feeds)
+      @ [
+          Sidebar.Heading
+            (match R.get me with Some a -> "@" ^ a.handle | None -> "You");
+        ]
+      @ (match R.get me with Some _ -> [ entry Mine ] | None -> [])
+      @ [ entry Favourites; entry Bookmarks ]
+      @
+      match R.get lists with
+      | [] -> []
+      | lists ->
+          Sidebar.Heading "Lists"
+          :: List.map (fun l -> entry (Source.List l)) lists
+    in
+    let sidebar_menu source =
+      if has_room desk then
+        Option.iter desk.add
+          (Dialog.menu [ [ ("Open in new column", source) ] ])
+    in
+    let back column =
+      column.place.used ();
+      Browsing.back column.place
+    in
+    let forward column =
+      column.place.used ();
+      Browsing.forward column.place
+    in
+    let searched, set_searched = R.create_signal ~equals:String.equal "" in
+    (* Typing opens what it finds in the first column, under the bar it is
+       typed in, and follows it there; emptying the box goes back. *)
+    let results = ref None in
+    let in_results () =
+      match (!results, Browsing.current first.place) with
+      | Some (page, _), Some shown -> page == shown
+      | Some _, None | None, _ -> false
+    in
+    let on_search text =
+      let typed = not (String.equal (String.trim text) "") in
+      R.set set_searched text;
+      match !results with
+      | Some (_, follow) when in_results () ->
+          if typed then follow text else back first
+      | Some _ | None ->
+          if typed then (
+            let page, follow = Browsing.search context first.place in
+            results := Some (page, follow);
+            first.place.used ();
+            Browsing.show first.place page;
+            follow text)
+    in
+    let body column =
+      <Match value=(Browsing.current column.place)>
+        (function
+        | Some (page : Browsing.page) -> page.view ()
+        | None -> <Glue />)
+      </Match>
+    in
+    let first_column () =
+      <Column spacing=No_spacing>
+        <Navigator>
+          <Navigator.Back
+            enabled=(Browsing.can_go_back first.place)
+            on_click=(fun () -> back first)
+          />
+          <Navigator.Forward
+            enabled=(Browsing.can_go_forward first.place)
+            on_click=(fun () -> forward first)
+          />
+          <Glue />
+          <Search
+            text=(if in_results () then R.get searched else "")
+            on_change=on_search
+          />
+        </Navigator>
+        (body first)
+      </Column>
+    in
+    (* What it shows is in its menu, as nothing in the sidebar says so. *)
+    let beside column =
+      let choices () =
+        let all = desk.sources () and own = R.get column.source in
+        List.map
+          (fun source -> (Source.name source, source))
+          (if List.exists (Source.equal own) all then all else all @ [ own ])
+      in
+      <Column spacing=No_spacing>
+        <Navigator>
+          <Navigator.Back
+            enabled=(Browsing.can_go_back column.place)
+            on_click=(fun () -> back column)
+          />
+          <Navigator.Forward
+            enabled=(Browsing.can_go_forward column.place)
+            on_click=(fun () -> forward column)
+          />
+          <Choice
+            choices=(choices ())
+            chosen=(Source.equal (R.get column.source))
+            on_choose=(fun source ->
+                        column.place.takes_keys := true;
+                        choose column source;
+                        keep_columns ())
+          />
+          <Glue />
+          <Icon_button
+            sign=(fun ~hovered:_ size -> Signs.close size)
+            tip="Close column"
+            on_click=(fun () -> desk.close column)
+          />
+        </Navigator>
+        (body column)
+      </Column>
+    in
+    (* How narrow it can be is its page's to say. *)
+    let framed view = <Frame width=(At_most Page_width.most)>view</Frame> in
+    <Row spacing=No_spacing>
+      <Sidebar
+        resizable=true
+        lines=(lines ())
+        selected=(Source.equal (R.get first.source))
+        on_select=desk.go
+        on_menu=sidebar_menu
+        foot=(<Frame width=Fill>
+                <Button
+                  on_click=(fun () ->
+                               R.set set_composing
+                                 (Some { Composer.answers = None }))>
+                  "New post"
+                </Button>
+              </Frame>)
+      />
+      <Match value=(R.get columns)>
+        (function
+        | [] | [ _ ] -> framed (first_column ())
+        | _ :: others ->
+            Split.make
+              ~children:
+                (List.map
+                   (fun view -> R.Const (framed view))
+                   (first_column () :: List.map beside others))
+              ())
+      </Match>
+    </Row>
+  in
+
+  let is_signed_in () = Option.is_some (R.get desk) in
+  let with_desk f = Option.iter f (R.get desk) in
+  let new_post () =
+    if is_signed_in () then
+      R.set set_composing (Some { Composer.answers = None })
+  in
+  let active () = Option.bind (R.get desk) (fun desk -> desk.active ()) in
+  let on_page f = Option.iter f (Option.bind (R.get desk) current) in
+  let room () = Option.fold ~none:false ~some:has_room (R.get desk) in
+  let page_source () =
+    Option.bind
+      (Option.bind (R.get desk) current)
+      (fun (page : Browsing.page) -> page.source ())
+  in
+  let beside () =
+    match R.get desk with
+    | None -> None
+    | Some desk -> (
+        match (desk.active (), R.get desk.columns) with
+        | Some column, first :: _ when not (Int.equal column.key first.key) ->
+            Some (desk, column)
+        | _, _ -> None)
+  in
+  App.on_open
+    (List.iter (fun address ->
+         if String.equal address notifications_address then
+           with_desk (fun desk -> desk.go Notifications)
+         else if String.equal address new_post_address then new_post ()));
+  let menus =
+    [
+      <Menu title="Post">
+        <Menu.Item
+          shortcut=(Key.Command (Char 'n'))
+          enabled=(is_signed_in ())
+          on_click=new_post>
+          "New post…"
+        </Menu.Item>
+      </Menu>;
+      <Menu title="View">
+        <Menu.Item
+          shortcut=(Key.Command Left)
+          enabled=(Option.fold ~none:false
+                     ~some:(fun column -> Browsing.can_go_back column.place)
+                     (active ()))
+          on_click=(fun () ->
+                     Option.iter (fun c -> Browsing.back c.place) (active ()))>
+          "Back"
+        </Menu.Item>
+        <Menu.Item
+          shortcut=(Key.Command Right)
+          enabled=(Option.fold ~none:false
+                     ~some:(fun column -> Browsing.can_go_forward column.place)
+                     (active ()))
+          on_click=(fun () ->
+                     Option.iter (fun c -> Browsing.forward c.place) (active ()))>
+          "Forward"
+        </Menu.Item>
+        <Menu.Item
+          shortcut=(Key.Command (Char 'r'))
+          enabled=(is_signed_in ())
+          on_click=(fun () ->
+                       on_page (fun (page : Browsing.page) -> page.refresh ()))>
+          "Refresh"
+        </Menu.Item>
+        <Menu.Separator />
+        <Menu.Choice
+          title="Add column"
+          enabled=(room ())
+          choices=(match R.get desk with
+                  | None -> []
+                  | Some desk ->
+                      List.map
+                        (fun source -> (Source.name source, source))
+                        (desk.sources ()))
+          chosen=(fun _ -> false)
+          on_choose=(fun source -> with_desk (fun desk -> desk.add source))
+        />
+        <Menu.Item
+          enabled=(room () && Option.is_some (page_source ()))
+          on_click=(fun () ->
+                     with_desk (fun desk ->
+                         Option.iter desk.add (page_source ())))>
+          "Open page in new column"
+        </Menu.Item>
+        <Menu.Item
+          enabled=(Option.is_some (beside ()))
+          on_click=(fun () ->
+                     Option.iter
+                       (fun (desk, column) -> desk.close column)
+                       (beside ()))>
+          "Close column"
+        </Menu.Item>
+      </Menu>;
+    ]
+  in
+  let program_menu =
+    [
+      <Menu.Item
+        checked=(R.get preferences).notifications
+        on_click=(fun () ->
+                     let now = R.get preferences in
+                     prefer { now with notifications = not now.notifications })>
+        "Show notifications"
+      </Menu.Item>;
+      <Menu.Item
+        checked=(in_deskbar ())
+        on_click=(fun () ->
+                     let now = R.get preferences in
+                     prefer { now with deskbar = not now.deskbar };
+                     if is_signed_in () then computer.tell_server Watch.changed)>
+        "Show in Deskbar"
+      </Menu.Item>;
+      <Menu.Item enabled=(is_signed_in ()) on_click=sign_out>
+        "Sign out…"
+      </Menu.Item>;
+    ]
+  in
+  <Window
+    title="Nelly"
+    size=(62., 52.)
+    margin=No_spacing
+    menus
+    program_menu
+    on_close=App.quit>
+    <Match value=(R.get account)>
+      (function
+      | Some account -> signed_in account
+      | None ->
+          Welcome.make ~sign_in:computer.sign_in ~create:computer.create
+            ~directory:(fun () -> Client.directory computer.web)
+            ~pictures ~open_url:web
+            ~on_signed_in:(fun account ->
+              (match Kept.Account.keep kept (Some account) with
+              | Ok () ->
+                  if in_deskbar () then computer.tell_server Watch.changed
+              | Error why ->
+                  Session.fail
+                    ("You are signed in, but will have to sign in again next \
+                      time: " ^ why));
+              R.set set_account (Some account))
+            ())
+    </Match>
+  </Window>;
+  Window.while_
+    (Derived (fun () -> Option.is_some (R.get composing)))
+    (fun () ->
+      match R.untrack (fun () -> (R.get desk, R.get composing)) with
+      | Some desk, Some start ->
+          Composer.make desk.session ~random:computer.random start
+            ~on_posted:(fun post ->
+              List.iter
+                (fun column ->
+                  Option.iter
+                    (fun (page : Browsing.page) -> page.posted post)
+                    (Browsing.current column.place))
+                (R.get desk.columns))
+            ~on_close:(fun () -> R.set set_composing None)
+      | (Some _ | None), _ -> ());
+  (* Made again for each picture pressed, even with another open. *)
+  R.create_effect (fun () ->
+      match (R.get desk, R.get viewing) with
+      | Some desk, Some opened ->
+          R.untrack (fun () ->
+              Viewer.make desk.session opened ~on_close:(fun () ->
+                  R.set set_viewing None))
+      | (Some _ | None), _ -> ())

@@ -1,0 +1,29 @@
+(executable
+ (name nelly)
+ (modules nelly)
+ (libraries
+  about
+  client
+  guitype
+  guitype-web
+  nelly_screens
+  watch
+  cstruct
+  logs
+  eio
+  eio_main
+  ptime.clock.os))
+
+(executable
+ (name nelly_server)
+ (modules nelly_server)
+ (libraries
+  about
+  client
+  guitype
+  guitype.haiku
+  guitype-web
+  watch
+  logs
+  eio
+  eio_main))

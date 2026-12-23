@@ -1,0 +1,564 @@
+(** The pages of a column: what each shows, and what is pressed in them. *)
+
+open Guitype
+module R = Reactive
+module Api = Mastodon.Api
+module Entity = Mastodon.Entity
+module Id = Mastodon.Id
+
+(* A page of a column: made again, its view begins where it was left. *)
+type page = {
+  title : unit -> string;
+  source : unit -> Source.t option;
+      (** What a column of its own would show it as. *)
+  view : unit -> View.t;
+  refresh : unit -> unit;
+  posted : Entity.post -> unit;  (** The person has sent a post. *)
+}
+
+(* A column's pages, the last opened first, and those Back left, the last
+   left first. *)
+type place = {
+  pages : page list R.accessor;
+  set_pages : page list R.setter;
+  ahead : page list R.accessor;
+  set_ahead : page list R.setter;
+  takes_keys : bool ref;
+      (** Whether a page made now takes the keyboard: not where one was chosen
+          in a list, whose arrows go from one to the next. *)
+  used : unit -> unit;  (** The person is in it. *)
+}
+
+(* What every column shares. *)
+type context = {
+  session : Session.t;
+  home : Entity.post Feed.t;
+  notifications : Entity.notification Feed.t;
+  read : Entity.notification -> unit;
+      (** The person has seen the notifications up to it. *)
+  web : string -> unit;
+  compose : Composer.start -> unit;
+  look : Viewer.opened -> unit;
+}
+
+let show place page =
+  place.takes_keys := true;
+  R.batch (fun () ->
+      R.set place.set_ahead [];
+      R.update place.set_pages (fun pages -> page :: pages))
+
+let can_go_back place = List.compare_length_with (R.get place.pages) 1 > 0
+let can_go_forward place = not (List.is_empty (R.get place.ahead))
+
+let back place =
+  match R.get place.pages with
+  | left :: (_ :: _ as rest) ->
+      place.takes_keys := true;
+      R.batch (fun () ->
+          R.update place.set_ahead (fun ahead -> left :: ahead);
+          R.set place.set_pages rest)
+  | [ _ ] | [] -> ()
+
+let forward place =
+  match R.get place.ahead with
+  | page :: ahead ->
+      place.takes_keys := true;
+      R.batch (fun () ->
+          R.set place.set_ahead ahead;
+          R.update place.set_pages (fun pages -> page :: pages))
+  | [] -> ()
+
+let current place = List.nth_opt (R.get place.pages) 0
+
+let post_row (p : Entity.post) : Post_view.row =
+  {
+    key = (p.id :> string);
+    said =
+      Option.map
+        (fun account -> { Post_view.event = Boosted; account; at = None })
+        p.booster;
+    status = Some p.status;
+    found = None;
+  }
+
+let notification_row (n : Entity.notification) : Post_view.row =
+  {
+    key = (n.id :> string);
+    said = Some { event = n.event; account = n.account; at = Some n.at };
+    status = n.status;
+    found = None;
+  }
+
+let waiting_text n one many =
+  if n = 1 then "Show 1 new " ^ one else Printf.sprintf "Show %d new %s" n many
+
+(* The posts of a timeline as they come, for as long as it is shown. *)
+let follow (session : Session.t) feed timeline =
+  let hear : Client.event -> unit = function
+    | Connected -> Feed.catch_up feed
+    | Arrived post -> Feed.arrive feed post
+    | Changed status -> Posts.changed session.posts status
+    | Deleted id -> Posts.deleted session.posts id
+    | Notified _ -> ()
+  in
+  R.create_effect (fun () ->
+      match (R.get session.server, Api.stream timeline) with
+      | Some { streaming; _ }, Some path ->
+          App.fork (fun () -> Client.follow session.client ~streaming path hear)
+      | (Some _ | None), _ -> ())
+
+(* A feed's page: its rows, or why there are none, and over them what waits to
+   be seen and what went wrong. *)
+let feed_view (session : Session.t) feed ~row ~one ~many ~empty ?header ?live
+    ~place ~on_press () =
+  let is_empty () = List.is_empty (Feed.items feed) in
+  let failed () =
+    match Feed.state feed with
+    | Failed why -> Some why
+    | Loading | Ready -> None
+  in
+  let title, hint = empty in
+  let rows =
+    Timeline.make
+      ~rows:(fun () -> List.map row (Feed.items feed))
+      ~nothing:(fun () ->
+        match Feed.state feed with
+        | Loading -> "Loading…"
+        | Ready -> title
+        | Failed _ -> "")
+      ~posts:session.posts ~pictures:session.pictures
+      ~now:(fun () -> R.get session.now)
+      ?seen:(Feed.seen feed) ~on_seen:(Feed.saw feed)
+      ~on_near_end:(fun () -> Feed.older feed)
+      ~on_press
+      ~on_focus:(fun () -> place.used ())
+      ()
+  in
+  Option.iter (fun follow -> follow ()) live;
+  if !(place.takes_keys) then Focus.later rows;
+  let list =
+    <Scroll border=false>
+      <Column spacing=No_spacing>
+        (match header with Some header -> header () | None -> rows)
+        <Show when_=(Option.is_some header)>(fun () -> rows)</Show>
+      </Column>
+    </Scroll>
+  in
+  <Column spacing=No_spacing>
+    <Show when_=(Feed.waiting feed > 0)>
+      (fun () ->
+        <Row margin=Small>
+          <Glue />
+          <Button on_click=(fun () -> Feed.show_waiting feed)>
+            (waiting_text (Feed.waiting feed) one many)
+          </Button>
+          <Glue />
+        </Row>)
+    </Show>
+    <Show when_=(Option.is_some (failed ()))>
+      (fun () ->
+        <Row margin=Small>
+          <Label truncate=true>(Option.value (failed ()) ~default:"")</Label>
+          <Button on_click=(fun () -> Feed.retry feed)>"Try again"</Button>
+        </Row>)
+    </Show>
+    <Pages shown=(if is_empty () && Option.is_none header then 1 else 0)>
+      list
+      (Nothing.make
+         ~title:(fun () ->
+           match Feed.state feed with
+           | Loading -> "Loading…"
+           | Ready -> title
+           | Failed _ -> "Nothing could be loaded")
+         ~hint:(fun () ->
+           match Feed.state feed with Ready -> hint | Loading | Failed _ -> "")
+         ())
+    </Pages>
+  </Column>
+
+let rec on_press ({ session; web; compose; look; _ } as context) place :
+    Post_view.press -> unit = function
+  | Open status -> show place (thread context place status)
+  | Open_profile account ->
+      show place (profile context place account.id (Some account))
+  | Open_link (Profile id) -> show place (profile context place id None)
+  | Open_link (Tag name) -> show place (tag context place name)
+  | Open_link (Web address) -> web address
+  | Reveal status ->
+      let shown = Posts.shown session.posts status in
+      Posts.show session.posts status
+        { shown with revealed = not shown.revealed }
+  | Uncover status ->
+      Posts.show session.posts status
+        { (Posts.shown session.posts status) with uncovered = true }
+  | View (media, i) -> (
+      match List.nth_opt media i with
+      | Some { kind = Image; id; _ } ->
+          let images =
+            List.filter
+              (fun (m : Entity.media) ->
+                match m.kind with
+                | Image -> true
+                | Video | Audio | Other -> false)
+              media
+          in
+          let at =
+            Option.value ~default:0
+              (List.find_index
+                 (fun (m : Entity.media) -> Id.Media.equal m.id id)
+                 images)
+          in
+          look { media = images; at }
+      | Some { kind = Video | Audio | Other; url; _ } -> web url
+      | None -> ())
+  | Reply status -> compose { answers = Some status }
+  | Toggle (status, mark) -> Session.toggle session status mark
+  | More status -> more context status
+
+and more { session; web; _ } (status : Entity.status) =
+  let own = Session.is_mine session status.account in
+  let link =
+    match status.url with
+    | Some url ->
+        [
+          ("Open in browser", fun () -> web url);
+          ("Copy link", fun () -> Clipboard.copy url);
+        ]
+    | None -> []
+  in
+  let copy =
+    [
+      ("Copy text", fun () -> Clipboard.copy (Mastodon.Rich.to_text status.body));
+    ]
+  in
+  let delete () =
+    if
+      Dialog.alert ~kind:Warning ~text:"Do you want to delete this post?"
+        ~buttons:[ ("Cancel", false); ("Delete", true) ]
+        ()
+    then
+      Session.ask session (Api.delete status.id) ~on_ok:(fun () ->
+          Posts.deleted session.posts status.id)
+  in
+  Option.iter
+    (fun act -> act ())
+    (Dialog.menu
+       ([ link @ copy ] @ if own then [ [ ("Delete…", delete) ] ] else []))
+
+and feed_of (session : Session.t) timeline =
+  Feed.make
+    ~key:(fun (p : Entity.post) -> (p.id :> string))
+    ~ask:(Client.page session.client)
+    (Api.timeline timeline)
+
+and timeline_page ({ session; _ } as context) place ~source ~empty timeline =
+  let feed = feed_of session timeline in
+  Feed.reload feed;
+  feed_page context place feed ~source ~empty ~live:(fun () ->
+      follow session feed timeline)
+
+and feed_page ?live ({ session; _ } as context) place feed ~source ~empty =
+  {
+    title = (fun () -> Source.name source);
+    source = (fun () -> Some source);
+    view =
+      feed_view session feed ~row:post_row ~one:"post" ~many:"posts" ~empty
+        ?live ~place ~on_press:(on_press context place);
+    refresh = (fun () -> Feed.reload feed);
+    posted = ignore;
+  }
+
+and tag context place name =
+  timeline_page context place (Of_tag name) ~source:(Tag name)
+    ~empty:("No posts", "No post here has this hashtag.")
+
+and thread ({ session; _ } as context) place (status : Entity.status) =
+  let alone = { Entity.before = []; after = [] } in
+  let around, set_around = R.create_signal alone in
+  let why, set_why = R.create_signal None in
+  let seen = ref None in
+  let ask () =
+    App.fork (fun () ->
+        match Client.call session.client (Api.context status.id) with
+        | Ok context ->
+            R.set set_why None;
+            R.set set_around context
+        | Error e -> R.set set_why (Some (Client.error_to_string e)))
+  in
+  R.detach ask;
+  let post : Entity.post = { id = status.id; booster = None; status } in
+  let rows () =
+    let { Entity.before; after } = R.get around in
+    List.map post_row (before @ (post :: after))
+  in
+  let view () =
+    let timeline =
+      Timeline.make ~rows
+        ~about:(status.id :> string)
+        ~posts:session.posts ~pictures:session.pictures
+        ~now:(fun () -> R.get session.now)
+        ~on_press:(fun press ->
+          match press with
+          | Open s when Id.Status.equal s.id status.id -> ()
+          | Open _ | Open_profile _ | Open_link _ | Reveal _ | Uncover _
+          | View _ | Reply _ | Toggle _ | More _ ->
+              on_press context place press)
+        ~on_focus:(fun () -> place.used ())
+        ?seen:!seen
+        ~on_seen:(fun rect -> seen := Some rect)
+        ()
+    in
+    if !(place.takes_keys) then Focus.later timeline;
+    <Column spacing=No_spacing>
+      <Show when_=(Option.is_some (R.get why))>
+        (fun () ->
+          <Row margin=Small>
+            <Label truncate=true>(Option.value (R.get why) ~default:"")</Label>
+            <Button on_click=ask>"Try again"</Button>
+          </Row>)
+      </Show>
+      <Scroll border=false>timeline</Scroll>
+    </Column>
+  in
+  {
+    title = (fun () -> "Post by " ^ status.account.name);
+    source = (fun () -> None);
+    view;
+    refresh = ask;
+    posted = (fun _ -> ask ());
+  }
+
+and profile ({ session; web; _ } as context) place id known =
+  let account, set_account = R.create_signal known in
+  let relationship, set_relationship = R.create_signal None in
+  let feed = feed_of session (Of_account id) in
+  let ask () =
+    Feed.reload feed;
+    App.fork (fun () ->
+        match Client.call session.client (Api.account id) with
+        | Ok account -> (
+            R.set set_account (Some account);
+            if not (Session.is_mine session account) then
+              match Client.call session.client (Api.relationship id) with
+              | Ok relationship -> R.set set_relationship (Some relationship)
+              | Error e ->
+                  Logging.warn (fun m ->
+                      m "could not tell whether an account is followed: %s"
+                        (Client.error_to_string e)))
+        | Error e ->
+            if Option.is_none (R.get account) then
+              Session.fail (Client.error_to_string e))
+  in
+  R.detach ask;
+  let follow () =
+    match R.get relationship with
+    | None -> ()
+    | Some { following; requested; _ } ->
+        Session.ask session
+          (Api.follow id (not (following || requested)))
+          ~on_ok:(fun () ->
+            match Client.call session.client (Api.relationship id) with
+            | Ok relationship -> R.set set_relationship (Some relationship)
+            | Error e -> Session.fail (Client.error_to_string e))
+  in
+  let header (first : Entity.account) () =
+    Profile.make ~pictures:session.pictures
+      ~account:(fun () -> Option.value (R.get account) ~default:first)
+      ~relationship:(fun () -> R.get relationship)
+      ~on_press:(function
+        | Profile.Follow -> follow () | Link address -> web address)
+      ()
+  in
+  let view () =
+    <Match value=(Option.is_some (R.get account))>
+      (fun _ ->
+        feed_view session feed ~row:post_row ~one:"post" ~many:"posts"
+          ~empty:("No posts", "This account has posted nothing.")
+          ?header:(Option.map header (R.untrack (fun () -> R.get account)))
+          ~place ~on_press:(on_press context place) ())
+    </Match>
+  in
+  {
+    title =
+      (fun () ->
+        Option.fold ~none:"Profile"
+          ~some:(fun (a : Entity.account) -> a.name)
+          (R.get account));
+    source =
+      (fun () ->
+        Option.map
+          (fun (a : Entity.account) ->
+            Source.Person { id = a.id; name = a.name })
+          (R.get account));
+    view;
+    refresh = ask;
+    posted = ignore;
+  }
+
+(* The server is asked once typing pauses for about as long as is between the
+   keys of one who types quickly, not at each key. *)
+let typing_pause = Mtime.Span.(300 * ms)
+
+(* What a search finds: people, hashtags and posts, each under its heading.
+   Given the words as they are typed, it shows what the last of them find. *)
+let search ({ session; _ } as context) place =
+  let found, set_found = R.create_signal None in
+  let why, set_why = R.create_signal None in
+  (* Whether what is shown is not yet what the words now typed find. *)
+  let waiting, set_waiting = R.create_signal ~equals:Bool.equal false in
+  let words = ref "" and asked = ref 0 in
+  let seen = ref None in
+  let ask () =
+    incr asked;
+    let mine = !asked and these = !words in
+    R.set set_waiting true;
+    App.fork (fun () ->
+        Client.pause session.client typing_pause;
+        if mine = !asked then
+          let answer = Client.call session.client (Api.search these) in
+          if mine = !asked then
+            match answer with
+            | Ok f ->
+                R.batch (fun () ->
+                    R.set set_waiting false;
+                    R.set set_why None;
+                    R.set set_found (Some (these, f)))
+            | Error e ->
+                R.batch (fun () ->
+                    R.set set_waiting false;
+                    R.set set_why (Some (Client.error_to_string e))))
+  in
+  let follow text =
+    words := String.trim text;
+    if not (String.equal !words "") then ask ()
+  in
+  let row key found : Post_view.row =
+    { key; said = None; status = None; found = Some found }
+  in
+  let rows () =
+    match R.get found with
+    | None -> []
+    | Some (_, { Entity.people; hashtags; posts }) ->
+        let group heading rows =
+          match rows with
+          | [] -> []
+          | rows -> row heading (Heading heading) :: rows
+        in
+        group "People"
+          (List.map
+             (fun (a : Entity.account) ->
+               row ("person " ^ (a.id :> string)) (Person a))
+             people)
+        @ group "Hashtags"
+            (List.map (fun name -> row ("tag " ^ name) (Hashtag name)) hashtags)
+        @ group "Posts" (List.map post_row posts)
+  in
+  let none () =
+    match R.get found with
+    | Some (_, { Entity.people = []; hashtags = []; posts = [] }) -> true
+    | Some _ | None -> false
+  in
+  let hint () =
+    Printf.sprintf "No person, hashtag or post has \u{201C}%s\u{201D} in it."
+      (match R.get found with Some (these, _) -> these | None -> "")
+  in
+  let view () =
+    let timeline =
+      Timeline.make ~rows ~posts:session.posts ~pictures:session.pictures
+        ~now:(fun () -> R.get session.now)
+        ~on_press:(on_press context place)
+        ~on_focus:(fun () -> place.used ())
+        ?seen:!seen
+        ~on_seen:(fun rect -> seen := Some rect)
+        ()
+    in
+    <Column spacing=No_spacing>
+      <Show when_=(Option.is_some (R.get why))>
+        (fun () ->
+          <Row margin=Small>
+            <Label truncate=true>(Option.value (R.get why) ~default:"")</Label>
+            <Button on_click=ask>"Try again"</Button>
+          </Row>)
+      </Show>
+      <Pages shown=(if R.get waiting then 2 else if none () then 1 else 0)>
+        <Scroll border=false>timeline</Scroll>
+        <Empty document=true title="Nothing found" hint=(hint ()) />
+        <Empty document=true title="Searching…" hint="" />
+      </Pages>
+    </Column>
+  in
+  ( {
+      title = (fun () -> !words);
+      source = (fun () -> None);
+      view;
+      refresh = ask;
+      posted = ignore;
+    },
+    follow )
+
+let notifications_page ({ session; notifications = feed; read; _ } as context)
+    place =
+  let view () =
+    R.create_effect (fun () ->
+        match Feed.items feed with
+        | newest :: _ -> R.untrack (fun () -> read newest)
+        | [] -> ());
+    feed_view session feed ~row:notification_row ~one:"notification"
+      ~many:"notifications"
+      ~empty:
+        ("No notifications", "Replies, boosts and new followers are shown here.")
+      ~place ~on_press:(on_press context place) ()
+  in
+  {
+    title = (fun () -> Source.name Notifications);
+    source = (fun () -> Some Source.Notifications);
+    view;
+    refresh = (fun () -> Feed.reload feed);
+    posted = ignore;
+  }
+
+let of_source ({ session; home; notifications; _ } as context) place
+    (source : Source.t) =
+  match source with
+  | Home ->
+      {
+        (feed_page context place home ~source
+           ~empty:
+             ( "Nothing here yet",
+               "Posts of the people you follow are shown here. Find some under \
+                This server." ))
+        with
+        posted =
+          (fun post ->
+            Feed.arrive home post;
+            Feed.show_waiting home);
+      }
+  | Notifications ->
+      Feed.show_waiting notifications;
+      notifications_page context place
+  | Local ->
+      timeline_page context place Local ~source
+        ~empty:("No posts", "Nobody on this server has posted.")
+  | Federated ->
+      timeline_page context place Federated ~source
+        ~empty:("No posts", "This server knows of no posts.")
+  | Favourites ->
+      timeline_page context place Favourites ~source
+        ~empty:("No favourites", "Posts you mark with a star are kept here.")
+  | Bookmarks ->
+      timeline_page context place Bookmarks ~source
+        ~empty:("No bookmarks", "Only you see what you bookmark.")
+  | List { id; _ } ->
+      timeline_page context place (Of_list id) ~source
+        ~empty:("No posts", "Nobody on this list has posted.")
+  | Tag name -> tag context place name
+  | Person { id; _ } -> profile context place id None
+  | Mine -> (
+      match R.untrack (fun () -> R.get session.me) with
+      | Some (a : Entity.account) -> profile context place a.id (Some a)
+      | None -> feed_page context place home ~source:Home ~empty:("", ""))
+
+let open_ context place source =
+  R.batch (fun () ->
+      R.set place.set_ahead [];
+      R.set place.set_pages [ of_source context place source ])

@@ -1,0 +1,3 @@
+(library
+ (name watch)
+ (libraries client kept mastodon guitype eio logs))
