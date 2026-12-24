@@ -1,5 +1,5 @@
 #!/bin/bash
-NAME=nelly VERSION=0.1.0 REVISION=1
+NAME=nelly VERSION=0.1.1 REVISION=1
 SUMMARY="A Mastodon client"
 DESCRIPTION="Read and write posts on Mastodon. Follow people on any server, \
 see replies as they arrive, and post pictures with descriptions."
