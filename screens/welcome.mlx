@@ -1,0 +1,440 @@
+open Guitype
+module R = Reactive
+module Entity = Mastodon.Entity
+
+type 'a browser = opened:(string -> unit) -> string -> ('a, Client.error) result
+type wish = Signing_in | Making
+
+(* A server is named without its https://, as a person writes it. *)
+type step =
+  | Start
+  | Choosing of wish
+  | Looking of { wish : wish; server : string }
+  | Waiting of { wish : wish; server : string; page : string option }
+
+let name_of address =
+  match String.split_on_char '/' address with
+  | [ _; ""; host ] -> host
+  | _ -> address
+
+(* What the window shows of a step: made again only as this changes. The list
+   and a server's page are one, so that Back finds the list where it was. *)
+type face = Welcoming | Among_servers of wish | Holding
+
+let face = function
+  | Start -> Welcoming
+  | Choosing wish | Looking { wish; _ } -> Among_servers wish
+  | Waiting _ -> Holding
+
+let same_wish a b =
+  match (a, b) with
+  | Signing_in, Signing_in | Making, Making -> true
+  | (Signing_in | Making), _ -> false
+
+let same_face a b =
+  match (a, b) with
+  | Welcoming, Welcoming | Holding, Holding -> true
+  | Among_servers a, Among_servers b -> same_wish a b
+  | (Welcoming | Among_servers _ | Holding), _ -> false
+
+type servers =
+  | Loading
+  | Listed of Entity.listing list
+  | Unlisted of string  (** Why. *)
+
+(* Ems. *)
+let text_width = 36.
+
+(* Nelly's country, over a few words, and what can be done in one row at the
+   window's foot, as Haiku's Installer has it. The country is as tall for its
+   width at any size, so that the window stops growing where the page does. *)
+let under_scene words buttons =
+  let shape = 0.6 in
+  let scene =
+    Canvas.make ~width:(Const 20.)
+      ~height:(Const (fun { Drawing.width; em; _ } -> width /. em *. shape))
+      ~grows:(Const Wide)
+      ~draw:(Const (fun size -> Scene.draw ~nelly:true (Scene.whole size)))
+      ()
+  in
+  <Frame width=(At_most Page_width.most)>
+    <Column spacing=No_spacing>
+      scene
+      <Separator />
+      <Column margin=Window_spacing>
+        <Row>
+          <Glue /> <Frame width=(Exactly text_width)>words</Frame> <Glue />
+        </Row>
+        buttons
+      </Column>
+    </Column>
+  </Frame>
+
+let banner ~pictures picture =
+  let shape = 0.36 in
+  let draw (size : Drawing.size) =
+    Scene.or_picture ~pictures
+      ~read:(fun file -> size.read ~height:(size.width /. 1.9 *. 2.) file)
+      (picture ()) (Scene.whole size)
+  in
+  Canvas.make ~width:(Const 20.)
+    ~height:(Const (fun { Drawing.width; em; _ } -> width /. em *. shape))
+    ~draw:(Const draw) ()
+
+let make ~sign_in ~create ~directory ~pictures ~open_url ~on_signed_in () =
+  let step, set_step = R.create_signal Start in
+  let typed, set_typed = R.create_signal ~equals:String.equal "" in
+  let shelf, set_shelf = R.create_signal ~equals:Servers.same_shelf All in
+  let servers, set_servers = R.create_signal Loading in
+  let note, set_note = R.create_signal ~equals:String.equal "" in
+  (* Each try has a number, so that one given up answers nobody. *)
+  let turn = ref 0 in
+  let cancel = ref ignore in
+  let go next =
+    incr turn;
+    !cancel ();
+    R.batch (fun () ->
+        R.set set_note "";
+        R.set set_step next)
+  in
+  let wait wish server ask ~on_ok =
+    Option.iter
+      (fun address ->
+        go (Waiting { wish; server; page = None });
+        let mine = !turn in
+        let opened page =
+          if mine = !turn then
+            R.set set_step (Waiting { wish; server; page = Some page })
+        in
+        App.fork (fun () ->
+            let given_up, give_up = Eio.Promise.create () in
+            (cancel :=
+               fun () -> ignore (Eio.Promise.try_resolve give_up () : bool));
+            let answer =
+              Eio.Fiber.first
+                (fun () ->
+                  Eio.Promise.await given_up;
+                  None)
+                (fun () -> Some (ask ~opened address))
+            in
+            if mine = !turn then
+              match answer with
+              | None -> ()
+              | Some (Ok answer) -> on_ok answer
+              | Some (Error e) ->
+                  go (Looking { wish; server });
+                  R.set set_note (Client.error_to_string e)))
+      (Mastodon.Api.server_of server)
+  in
+  let start_signing_in server =
+    wait Signing_in server sign_in ~on_ok:on_signed_in
+  in
+  let has_one server = go (Looking { wish = Signing_in; server }) in
+  let start_making server =
+    wait Making server create ~on_ok:(function
+      | Client.Sign_in.Signed_in account -> on_signed_in account
+      | Elsewhere ->
+          has_one server;
+          R.set set_note
+            (server
+           ^ " has opened in your browser. Once your account there is ready, \
+              sign in here."))
+  in
+  let load () =
+    R.set set_servers Loading;
+    App.fork (fun () ->
+        R.set set_servers
+          (match directory () with
+          | Ok found -> Listed (List.stable_sort Servers.by_people found)
+          | Error e -> Unlisted (Client.error_to_string e)))
+  in
+  let choose wish =
+    R.batch (fun () ->
+        R.set set_typed "";
+        R.set set_shelf
+          (match wish with Signing_in -> All | Making -> At_once);
+        go (Choosing wish));
+    match R.get servers with Listed _ -> () | Loading | Unlisted _ -> load ()
+  in
+  let listed () =
+    match R.get servers with Listed all -> all | Loading | Unlisted _ -> []
+  in
+  let listing server =
+    List.find_opt
+      (fun (l : Entity.listing) -> String.equal l.domain server)
+      (listed ())
+  in
+  let is_searching () = not (String.equal (String.trim (R.get typed)) "") in
+  (* A server that is in no directory can still be typed, or an address on
+     one. *)
+  let own () = Option.map name_of (Mastodon.Api.server_of (R.get typed)) in
+  let card_of (l : Entity.listing) : Server_cards.card =
+    {
+      name = l.domain;
+      about = l.about;
+      note = Servers.note l;
+      picture = l.picture;
+    }
+  in
+  (* A search is of every server, whichever were shown. *)
+  let cards =
+    R.create_memo (fun () ->
+        let own = own () in
+        let is_own (l : Entity.listing) =
+          Option.equal String.equal own (Some l.domain)
+        in
+        let first, others =
+          List.partition is_own
+            (List.filter
+               (fun l ->
+                 if is_searching () then
+                   is_own l || Servers.matches (R.get typed) l
+                 else Servers.is_on (R.get shelf) l)
+               (listed ()))
+        in
+        let unlisted : Server_cards.card list =
+          match (own, first) with
+          | Some name, [] ->
+              [
+                {
+                  name;
+                  about = "Not in the list, but Nelly can ask it.";
+                  note = "";
+                  picture = None;
+                };
+              ]
+          | Some _, _ :: _ | None, _ -> []
+        in
+        unlisted @ List.map card_of (first @ others))
+  in
+  let look wish server = go (Looking { wish; server }) in
+  let start () =
+    under_scene
+      <Column>
+        <Heading align=Center size=1.8>"Welcome to Nelly"</Heading>
+        <Label align=Center>"Mastodon, at home on your computer"</Label>
+      </Column>
+      <Row>
+        <Glue />
+        <Button on_click=(fun () -> choose Making)>"Create an account"</Button>
+        <Button default=true on_click=(fun () -> choose Signing_in)>
+          "Sign in"
+        </Button>
+      </Row>
+  in
+  let looked_at () =
+    match R.get step with
+    | Looking { wish; server } -> Some (wish, server)
+    | Start | Choosing _ | Waiting _ -> None
+  in
+  let server_page wish server =
+    let own = R.create_memo (fun () -> listing server) in
+    let said f = Option.fold ~none:"Not known" ~some:f (R.get own) in
+    let makes_one = same_wish wish Making in
+    let has_one = not makes_one in
+    let making =
+      <Button default=makes_one on_click=(fun () -> start_making server)>
+        "Create an account"
+      </Button>
+    and signing_in =
+      <Button default=has_one on_click=(fun () -> start_signing_in server)>
+        "Sign in"
+      </Button>
+    in
+    let first, second =
+      match wish with
+      | Signing_in -> (making, signing_in)
+      | Making -> (signing_in, making)
+    in
+    <Scroll border=false>
+      <Frame width=(At_most Page_width.most)>
+        <Column spacing=No_spacing>
+          (banner ~pictures (fun () ->
+               Option.bind (R.get own) (fun (l : Entity.listing) -> l.picture)))
+          <Column margin=Window_spacing>
+            <Wrap><Title>server</Title> <Row>first second</Row></Wrap>
+            <Show when_=(not (String.equal (R.get note) ""))>
+              (fun () -> <Paragraph>(R.get note)</Paragraph>)
+            </Show>
+            <Separator />
+            <Row spacing=(Ems 2.)>
+              <Column>
+                <Paragraph>
+                  (match R.get own with
+                  | Some { about = ""; _ } -> "It says nothing of itself."
+                  | Some { about; _ } -> about
+                  | None -> "This server is not in the list.")
+                </Paragraph>
+                <Paragraph>
+                  "You can follow people on every other server from here, and \
+                   move to another later. The server's own page opens in your \
+                   browser, so Nelly never sees your password."
+                </Paragraph>
+                <Glue />
+              </Column>
+              <Column>
+                <Details>
+                  <Details.Item name="Last week">
+                    (said (fun l -> Servers.people l.people))
+                  </Details.Item>
+                  <Details.Item name="Languages">
+                    (said Servers.languages)
+                  </Details.Item>
+                  <Details.Item name="Category">
+                    (said (fun l -> Servers.category_name l.category))
+                  </Details.Item>
+                  <Details.Item name="Joining">
+                    (said (fun l ->
+                         if l.reviewed then
+                           "Its team looks at each new account, which can take \
+                            a day or more"
+                         else "Open to anyone, at once"))
+                  </Details.Item>
+                </Details>
+                <Glue />
+              </Column>
+            </Row>
+          </Column>
+        </Column>
+      </Frame>
+    </Scroll>
+  in
+  let among_servers wish =
+    let search =
+      <Search
+        text=(R.get typed)
+        on_change=(fun text ->
+                      R.batch (fun () ->
+                          R.set set_typed text;
+                          if Option.is_some (looked_at ()) then
+                            go (Choosing wish)))
+      />
+    in
+    let back () =
+      match looked_at () with Some _ -> go (Choosing wish) | None -> go Start
+    in
+    let empty =
+      Nothing.make
+        ~title:(fun () ->
+          match R.get servers with
+          | Loading -> "Loading…"
+          | Listed _ -> "No server found"
+          | Unlisted _ -> "The list of servers could not be loaded")
+        ~hint:(fun () ->
+          match R.get servers with
+          | Loading -> ""
+          | Listed _ -> "Try another word, or type a server's whole name."
+          | Unlisted why ->
+              why ^ " You can still type the name of a server above.")
+        ()
+    in
+    let shown () =
+      match (looked_at (), R.get cards) with
+      | Some _, _ -> 2
+      | None, [] -> 1
+      | None, _ :: _ -> 0
+    in
+    <Row spacing=No_spacing>
+      <Sidebar
+        resizable=true
+        lines=(Servers.sidebar (listed ()))
+        selected=(fun s ->
+                   (not (is_searching ())) && Servers.same_shelf s (R.get shelf))
+        on_select=(fun s ->
+                    R.batch (fun () ->
+                        R.set set_typed "";
+                        R.set set_shelf s;
+                        go (Choosing wish)))
+      />
+      <Frame width=(At_most Page_width.most)>
+        <Column spacing=No_spacing>
+          <Navigator>
+            <Navigator.Back on_click=back /> <Glue /> search
+          </Navigator>
+          <Pages shown=(shown ())>
+            <Scroll border=false document=false margin=No_spacing>
+              (Server_cards.make ~pictures
+                 ~cards:(fun () -> R.get cards)
+                 ~on_open:(look wish) ())
+            </Scroll>
+            empty
+            <Match value=(looked_at ())>
+              (function
+              | Some (wish, server) -> server_page wish server
+              | None -> <Glue />)
+            </Match>
+          </Pages>
+        </Column>
+      </Frame>
+    </Row>
+  in
+  let waiting () =
+    let now () =
+      match R.get step with
+      | Waiting { wish; server; page } -> Some (wish, server, page)
+      | Start | Choosing _ | Looking _ -> None
+    in
+    let page () = Option.bind (now ()) (fun (_, _, page) -> page) in
+    let makes_one =
+      match R.untrack now with
+      | Some (Making, _, _) -> true
+      | Some (Signing_in, _, _) | None -> false
+    in
+    let words =
+      <Column>
+        <Heading align=Center>"Continue in your browser"</Heading>
+        <Paragraph>
+          (match now () with
+          | None -> ""
+          | Some (_, server, None) -> "Asking " ^ server ^ "…"
+          | Some (Signing_in, server, Some _) ->
+              server
+              ^ " has opened in your browser. Sign in there and let Nelly in, \
+                 then come back here."
+          | Some (Making, server, Some _) ->
+              server
+              ^ " has opened in your browser. Make your account there; if it \
+                 sends you an email, open the link in it on this computer. \
+                 When it asks, let Nelly in.")
+        </Paragraph>
+      </Column>
+    in
+    let open_again =
+      <Button
+        enabled=(Option.is_some (page ()))
+        on_click=(fun () -> Option.iter open_url (page ()))>
+        "Open again"
+      </Button>
+    and cancel =
+      <Button
+        on_click=(fun () ->
+                     Option.iter
+                       (fun (wish, server, _) -> look wish server)
+                       (now ()))>
+        "Cancel"
+      </Button>
+    in
+    (* An account made in the browser can be held up there, by an email to
+     answer, and is then signed in to apart. *)
+    let signs_in =
+      <Button
+        default=true
+        enabled=(Option.is_some (page ()))
+        on_click=(fun () ->
+                   Option.iter
+                     (fun (_, server, _) -> start_signing_in server)
+                     (now ()))>
+        "I have an account now"
+      </Button>
+    in
+    under_scene words
+      (if makes_one then <Row>open_again <Glue /> cancel signs_in</Row>
+       else <Row>open_again <Glue /> cancel</Row>)
+  in
+  let shown = R.create_memo ~equals:same_face (fun () -> face (R.get step)) in
+  <Match value=(R.get shown)>
+    (function
+    | Welcoming -> start ()
+    | Among_servers wish -> among_servers wish
+    | Holding -> waiting ())
+  </Match>

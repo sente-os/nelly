@@ -1,0 +1,13 @@
+(library
+ (name client)
+ (libraries
+  guitype-web
+  mastodon
+  eio
+  logs
+  mtime
+  spindle-client
+  spindle-http
+  wiretype)
+ (preprocess
+  (pps ppx_wiretype)))

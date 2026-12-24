@@ -1,0 +1,42 @@
+(test
+ (name test_mastodon)
+ (modules test_mastodon)
+ (libraries mastodon ptime alcotest qcheck-core qcheck-alcotest))
+
+(test
+ (name test_client)
+ (modules test_client)
+ (libraries
+  client
+  mastodon
+  spindle-http
+  eio
+  eio.mock
+  eio_main
+  mtime
+  alcotest))
+
+; The windows, on a screen that is text.
+
+(test
+ (name test_screens)
+ (modules test_screens)
+ (libraries
+  client
+  kept
+  mastodon
+  nelly_screens
+  guitype
+  guitype-web
+  spindle-http
+  eio
+  eio.mock
+  eio_main
+  unix
+  ptime
+  alcotest))
+
+(test
+ (name test_server)
+ (modules test_server)
+ (libraries client kept watch guitype eio eio.mock eio_main alcotest))

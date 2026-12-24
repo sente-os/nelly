@@ -1,0 +1,303 @@
+open Guitype
+module R = Reactive
+module Api = Mastodon.Api
+module Entity = Mastodon.Entity
+
+type start = { answers : Entity.status option }
+
+type attached = {
+  path : string;
+  type_ : string;
+  description : string R.accessor;
+  set_description : string R.setter;
+}
+
+let type_of path =
+  match String.lowercase_ascii (Filename.extension path) with
+  | ".png" -> Some "image/png"
+  | ".jpg" | ".jpeg" -> Some "image/jpeg"
+  | ".gif" -> Some "image/gif"
+  | ".webp" -> Some "image/webp"
+  | ".mp4" -> Some "video/mp4"
+  | ".webm" -> Some "video/webm"
+  | ".mov" -> Some "video/quicktime"
+  | ".mp3" -> Some "audio/mpeg"
+  | ".ogg" -> Some "audio/ogg"
+  | _ -> None
+
+let visibilities : (string * Entity.visibility) list =
+  [
+    ("Public", Public);
+    ("Unlisted", Unlisted);
+    ("Followers", Followers);
+    ("Only those mentioned", Direct);
+  ]
+
+let same_visibility a b =
+  String.equal (Entity.visibility_to_string a) (Entity.visibility_to_string b)
+
+(* Whoever wrote it and whoever it mentions, but the person who replies. *)
+let mentions (session : Session.t) (s : Entity.status) =
+  let me =
+    Option.map (fun (a : Entity.account) -> a.handle) (R.get session.me)
+  in
+  let handles =
+    s.account.handle
+    :: List.map (fun (m : Entity.mention) -> m.handle) s.mentions
+  in
+  List.fold_left
+    (fun found handle ->
+      if Option.equal String.equal me (Some handle) || List.mem handle found
+      then found
+      else handle :: found)
+    [] handles
+  |> List.rev_map (fun handle -> "@" ^ handle ^ " ")
+  |> String.concat ""
+
+let hex bytes = Digest.to_hex (Digest.string bytes)
+
+(* Its first [most] bytes, cut where a letter begins, and an ellipsis if more. *)
+let first most text =
+  if String.length text <= most then text
+  else
+    let rec start i =
+      if i > 0 && Char.code text.[i] land 0xC0 = 0x80 then start (i - 1) else i
+    in
+    String.trim (String.sub text 0 (start most)) ^ "…"
+
+(* The post answered, as its first lines say it: who, in bold, and a few of
+   their words, fainter. *)
+let answered (s : Entity.status) =
+  let name = s.account.name in
+  let words =
+    first 240
+      (String.map
+         (function '\n' -> ' ' | c -> c)
+         (Mastodon.Rich.to_text s.body))
+  in
+  let text = name ^ "  " ^ words in
+  let span ~from ~upto ~bold tone : Paragraph.span =
+    { from; upto; size = Body; bold; italic = false; fixed = false; tone }
+  in
+  <Paragraph
+    spans=[
+            span ~from:0 ~upto:(String.length name) ~bold:true Text;
+            span ~from:(String.length name) ~upto:(String.length text)
+              ~bold:false Muted;
+          ]>
+    text
+  </Paragraph>
+
+let read path =
+  match In_channel.with_open_bin path In_channel.input_all with
+  | contents -> Ok contents
+  | exception Sys_error why -> Error ("The file could not be read: " ^ why)
+
+let ( let* ) = Result.bind
+
+let rec upload_all client ids = function
+  | [] -> Ok (List.rev ids)
+  | { path; type_; description; _ } :: rest ->
+      let* contents = read path in
+      let* id =
+        Result.map_error Client.error_to_string
+          (Client.upload client ~name:(Filename.basename path) ~type_
+             ~description:(String.trim (R.get description))
+             contents)
+      in
+      upload_all client (id :: ids) rest
+
+let make (session : Session.t) ~random { answers } ~on_posted ~on_close =
+  let first =
+    R.untrack (fun () -> Option.fold ~none:"" ~some:(mentions session) answers)
+  in
+  let value, set_value =
+    R.create_signal
+      {
+        Text_area.text = first;
+        from = String.length first;
+        upto = String.length first;
+      }
+  in
+  let first_warning =
+    Option.fold ~none:"" ~some:(fun (s : Entity.status) -> s.warning) answers
+  in
+  let warning, set_warning =
+    R.create_signal ~equals:String.equal first_warning
+  in
+  let warns, set_warns =
+    R.create_signal ~equals:Bool.equal (not (String.equal first_warning ""))
+  in
+  let visibility, set_visibility =
+    R.create_signal ~equals:same_visibility
+      (Option.fold ~none:Entity.Public
+         ~some:(fun (s : Entity.status) -> s.visibility)
+         answers)
+  in
+  let attached, set_attached = R.create_signal [] in
+  let sending, set_sending = R.create_signal ~equals:Bool.equal false in
+  let once = hex (random 16) in
+  let allowed f ~default =
+    Option.fold ~none:default ~some:f (R.get session.server)
+  in
+  let left () =
+    allowed (fun (s : Entity.server) -> s.most_letters) ~default:500
+    - Api.letters (R.get value).text
+    - if R.get warns then Api.letters (R.get warning) else 0
+  in
+  let room () =
+    allowed (fun (s : Entity.server) -> s.most_media) ~default:4
+    - List.length (R.get attached)
+  in
+  let is_empty () =
+    String.equal (String.trim (R.get value).text) ""
+    && List.is_empty (R.get attached)
+  in
+  let is_untouched () =
+    String.equal (R.get value).text first && List.is_empty (R.get attached)
+  in
+  let ready () = (not (R.get sending)) && (not (is_empty ())) && left () >= 0 in
+  let close () =
+    if R.get sending then ()
+    else if
+      is_untouched ()
+      || Dialog.alert ~kind:Warning
+           ~text:"This post has not been sent. Do you want to discard it?"
+           ~buttons:[ ("Cancel", false); ("Discard", true) ]
+           ()
+    then on_close ()
+  in
+  let send () =
+    if ready () then (
+      R.set set_sending true;
+      App.fork (fun () ->
+          let sent =
+            let* media = upload_all session.client [] (R.get attached) in
+            Result.map_error Client.error_to_string
+              (Client.call session.client
+                 (Api.publish ~once
+                    {
+                      text = (R.get value).text;
+                      warning = (if R.get warns then R.get warning else "");
+                      visibility = R.get visibility;
+                      answers =
+                        Option.map (fun (s : Entity.status) -> s.id) answers;
+                      media;
+                    }))
+          in
+          R.set set_sending false;
+          match sent with
+          | Ok post ->
+              on_posted post;
+              on_close ()
+          | Error why -> Session.fail why))
+  in
+  let attach () =
+    let paths = Dialog.open_files ~title:"Add pictures" ~button:"Add" () in
+    let known, unknown =
+      List.partition_map
+        (fun path ->
+          match type_of path with
+          | Some type_ ->
+              let description, set_description =
+                R.create_signal ~equals:String.equal ""
+              in
+              Left { path; type_; description; set_description }
+          | None -> Right (Filename.basename path))
+        paths
+    in
+    let here = R.get attached in
+    let known =
+      List.filter
+        (fun a -> not (List.exists (fun b -> String.equal a.path b.path) here))
+        known
+    in
+    let taken = List.filteri (fun i _ -> i < room ()) known in
+    R.set set_attached (here @ taken);
+    match unknown with
+    | [] ->
+        if List.compare_lengths taken known < 0 then
+          Dialog.tell
+            (Printf.sprintf "A post on this server has at most %d files."
+               (List.length here + List.length taken))
+    | names ->
+        Dialog.tell ~kind:Stop
+          ("This is not a picture, a video or a sound: "
+         ^ String.concat ", " names)
+  in
+  let attachment file =
+    let a () = R.get file in
+    <Row>
+      <Icon size=32. source=(Icon.File (a ()).path) />
+      <Text_field
+        label="Description:"
+        enabled=(not (R.get sending))
+        text=(R.get (a ()).description)
+        on_change=(fun text -> R.set (a ()).set_description text)
+      />
+      <Button
+        enabled=(not (R.get sending))
+        on_click=(fun () ->
+                   let path = (a ()).path in
+                   R.update set_attached
+                     (List.filter (fun b -> not (String.equal b.path path))))>
+        "Remove"
+      </Button>
+    </Row>
+  in
+  let title =
+    match answers with
+    | None -> "New post"
+    | Some s -> "Reply to " ^ s.account.name
+  in
+  let text =
+    <Text_area
+      value=(R.get value)
+      field=true
+      lines=8
+      placeholder="What is on your mind?"
+      on_change=(R.set set_value)
+    />
+  in
+  <Window
+    title
+    size=(34., 18.)
+    max_width=Page_width.most
+    document=true
+    shortcuts=[ (Key.Escape, close); (Key.Command Enter, send) ]
+    on_close=close>
+    <Show when_=(Option.is_some answers)>
+      (fun () -> Option.fold ~none:<Glue /> ~some:answered answers)
+    </Show>
+    <Form>
+      <Form.Field label="Visible to:">
+        <Choice
+          choices=visibilities
+          chosen=(same_visibility (R.get visibility))
+          on_choose=(R.set set_visibility)
+        />
+      </Form.Field>
+    </Form>
+    <Show when_=(R.get warns)>
+      (fun () ->
+        <Text_field
+          label="Warning:" text=(R.get warning) on_change=(R.set set_warning)
+        />)
+    </Show>
+    text
+    <For key=(fun a -> a.path) each=(R.get attached)>attachment</For>
+    <Row>
+      <Button enabled=((not (R.get sending)) && room () > 0) on_click=attach>
+        "Add pictures…"
+      </Button>
+      <Checkbox checked=(R.get warns) on_toggle=(R.set set_warns)>
+        "Content warning"
+      </Checkbox>
+      <Glue />
+      <Label fill=false>
+        (if R.get sending then "Sending…" else string_of_int (left ()))
+      </Label>
+      <Button enabled=(ready ()) on_click=send>"Post"</Button>
+    </Row>
+  </Window>;
+  View.focus text

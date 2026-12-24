@@ -1,0 +1,17 @@
+(library
+ (name nelly_screens)
+ (libraries
+  guitype
+  guitype-web
+  client
+  kept
+  mastodon
+  watch
+  eio
+  logs
+  mtime
+  ptime
+  unix
+  wiretype)
+ (preprocess
+  (pps ppx_guitype ppx_wiretype)))

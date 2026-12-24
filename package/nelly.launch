@@ -1,0 +1,11 @@
+# Nelly's server from login, in the background: it quits at once if nobody is
+# signed in, or Nelly is not to be in Deskbar. Not named after its signature:
+# a job of the program's name would hold BMessenger(signature) lookups while
+# it waits.
+target desktop {
+	job nelly-autostart {
+		launch /system/bin/nelly_server
+		on initial_volumes_mounted
+		no_safemode
+	}
+}

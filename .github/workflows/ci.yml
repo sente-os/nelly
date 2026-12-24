@@ -1,0 +1,20 @@
+name: Check a change
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A newer push to a pull request stops the run it makes old.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    uses: sente-os/packages/.github/workflows/check.yml@main
+    with:
+      app: nelly
