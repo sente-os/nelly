@@ -78,6 +78,11 @@ let make computer ~now ~mono_clock ~folder ~cache () =
   in
   let account, set_account = R.create_signal (Kept.Account.read kept) in
   let composing, set_composing = R.create_signal None in
+  let is_composing = R.Derived (fun () -> Option.is_some (R.get composing)) in
+  let compose start =
+    R.set set_composing (Some start);
+    Window.to_front is_composing
+  in
   let viewing, set_viewing = R.create_signal None in
   let desk, set_desk = R.create_signal None in
   let web address =
@@ -173,7 +178,7 @@ let make computer ~now ~mono_clock ~folder ~cache () =
         notifications;
         read;
         web;
-        compose = (fun start -> R.set set_composing (Some start));
+        compose;
         look = (fun opened -> R.set set_viewing (Some opened));
       }
     in
@@ -452,9 +457,7 @@ let make computer ~now ~mono_clock ~folder ~cache () =
         on_menu=sidebar_menu
         foot=(<Frame width=Fill>
                 <Button
-                  on_click=(fun () ->
-                               R.set set_composing
-                                 (Some { Composer.answers = None }))>
+                  on_click=(fun () -> compose { Composer.answers = None })>
                   "New post"
                 </Button>
               </Frame>)
@@ -476,8 +479,7 @@ let make computer ~now ~mono_clock ~folder ~cache () =
   let is_signed_in () = Option.is_some (R.get desk) in
   let with_desk f = Option.iter f (R.get desk) in
   let new_post () =
-    if is_signed_in () then
-      R.set set_composing (Some { Composer.answers = None })
+    if is_signed_in () then compose { Composer.answers = None }
   in
   let active () = Option.bind (R.get desk) (fun desk -> desk.active ()) in
   let on_page f = Option.iter f (Option.bind (R.get desk) current) in
@@ -616,9 +618,7 @@ let make computer ~now ~mono_clock ~folder ~cache () =
             ())
     </Match>
   </Window>;
-  Window.while_
-    (Derived (fun () -> Option.is_some (R.get composing)))
-    (fun () ->
+  Window.while_ is_composing (fun () ->
       match R.untrack (fun () -> (R.get desk, R.get composing)) with
       | Some desk, Some start ->
           Composer.make desk.session ~random:computer.random start

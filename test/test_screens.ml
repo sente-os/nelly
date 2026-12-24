@@ -411,6 +411,14 @@ let replies =
         "answers" (Some "5")
         (List.assoc_opt "in_reply_to_id" (fields world)))
 
+let writing_in_front =
+  test "a post being written comes to the front" (fun _ screen ->
+      Headless.press screen "New post";
+      Headless.write screen "Half a thought";
+      Headless.press screen "New post";
+      shows screen {|window "New post" in front|};
+      shows screen "Half a thought")
+
 let discards =
   test "a post not sent is not lost by accident" (fun _ screen ->
       Headless.press screen "New post";
@@ -691,7 +699,7 @@ let () =
           notifies;
           fails;
         ] );
-      ("doing", [ marks; posts; replies; discards; refused ]);
+      ("doing", [ marks; posts; replies; writing_in_front; discards; refused ]);
       ( "signing in",
         [
           signs_in;

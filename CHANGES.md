@@ -1,5 +1,14 @@
 # Changes
 
+## 0.1.1 (2026-12-24)
+
+New post finds the post being written.
+
+### Fixed
+
+- New post brings the post being written to the front, when its window is behind
+  another or minimised.
+
 ## 0.1.0 (2026-12-24)
 
 The first version: one account, its timelines, conversations, notifications
